@@ -1,0 +1,3 @@
+now earlier version was using tools but here we will be using MCP to integrate tools instead of creating out own tools, first of all to integrate with MCP we need to convert the code we have into asynch function and then work on it, we know how async works its used for parallel worflow execution
+lets say our query needs 2/3 tools to be used so we can run them parallely using async function 
+here ainvoke means async invoke
