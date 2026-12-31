@@ -1,7 +1,7 @@
 import "highlight.js/styles/github-dark.css";
 
 import { useStore } from "../context/StoreContext";
-import React, { useState } from "react";
+import React, { useState, useRef } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
@@ -231,151 +231,313 @@ const Messages = () => {
 
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
+  const fileInputRef = useRef(null);
+  const [uploading, setUploading] = useState(false);
+  const [uploadStatus, setUploadStatus] = useState("");
+  // Human-in-the-loop approval state
+const [pendingApproval, setPendingApproval] = useState(null);
+const [approvalLoading, setApprovalLoading] = useState(false);
 
-  const handleSendMessage = async (e) => {
-    e.preventDefault();
+const hasPendingApproval = Boolean(
+  pendingApproval &&
+  currentThread?.thread_id &&
+  pendingApproval.thread_id === currentThread.thread_id
+);
 
-    const message = input.trim();
+  const handleFileUpload = async (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = "";
 
-    if (!message || loading) {
+  if (!file) return;
+
+  if (!currentThread?.thread_id) {
+    setUploadStatus("Start a chat before uploading a PDF.");
+    return;
+  }
+
+  if (file.type !== "application/pdf") {
+    setUploadStatus("Only PDF files are allowed.");
+    return;
+  }
+
+  if (file.size > 20 * 1024 * 1024) {
+    setUploadStatus("Maximum file size is 20 MB.");
+    return;
+  }
+
+  try {
+    setUploading(true);
+    setUploadStatus("Uploading and processing PDF...");
+
+    const formData = new FormData();
+    formData.append("thread_id", currentThread.thread_id);
+    formData.append("file", file);
+
+    const response = await fetch(
+      `${BACKEND_URL}/documents/upload`,
+      {
+        method: "POST",
+        body: formData,
+      }
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(data.detail || "Upload failed");
+    }
+
+    setUploadStatus(`Uploaded: ${data.filename}`);
+  } catch (error) {
+    console.error("PDF upload error:", error);
+    setUploadStatus(error.message);
+  } finally {
+    setUploading(false);
+  }
+};
+// Handle workflow responses from the backend
+const handleWorkflowResponse = (data, threadId) => {
+  if (data.status === "awaiting_approval") {
+    const approval = data.approval_requests?.[0];
+
+    if (approval) {
+      setPendingApproval({
+        ...approval,
+        thread_id: threadId,
+      });
+    } else {
+      setPendingApproval(null);
+      console.warn("Approval payload was not returned.");
+    }
+
+    return;
+  }
+
+  setPendingApproval(null);
+};
+
+// Resume the paused LangGraph workflow
+const handleApproval = async (approved) => {
+  if (
+    !currentThread?.thread_id ||
+    !pendingApproval ||
+    approvalLoading
+  ) {
+    return;
+  }
+
+  const threadId = currentThread.thread_id;
+
+  try {
+    setApprovalLoading(true);
+
+    const response = await fetch(`${BACKEND_URL}/approved`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        thread_id: threadId,
+        approved: approved,
+      }),
+    });
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(
+        data.detail || "Could not submit your decision."
+      );
+    }
+
+    console.log("Approval response:", data);
+
+    // Another approval request may occur
+    if (data.status === "awaiting_approval") {
+      handleWorkflowResponse(data, threadId);
       return;
     }
 
-    try {
-      setLoading(true);
+    setPendingApproval(null);
 
-      // =====================================================
-      // NEW CHAT
-      // =====================================================
-
-      if (currentThread === null) {
-        const response = await fetch(
-          `${BACKEND_URL}/new_chat`,
-          {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              message: message,
-            }),
-          }
-        );
-
-        if (!response.ok) {
-          throw new Error("Failed to create new chat");
-        }
-
-        const data = await response.json();
-
-        console.log("New chat response:", data);
-
-        const newThreadId = data.thread_id;
-
-        /*
-         * Backend created the thread and generated
-         * the assistant response.
-         *
-         * We already know both messages, so add them
-         * directly to React state.
-         */
-
-        setMessages([
-          {
-            id: `user-${Date.now()}`,
-            thread_id: newThreadId,
-            role: "user",
-            content: message,
-          },
-          {
-            id: `assistant-${Date.now()}`,
-            thread_id: newThreadId,
-            role: "assistant",
-            content: data.assistant_message,
-          },
-        ]);
-
-        /*
-         * Refresh threads because a new thread was
-         * created in the database.
-         */
-
-        const updatedThreads = await fetchThreads();
-
-        const newThread = updatedThreads.find(
-          (thread) => thread.thread_id === newThreadId
-        );
-
-        if (newThread) {
-          setCurrentThread(newThread);
-        }
-      }
-
-      // =====================================================
-      // EXISTING CHAT
-      // =====================================================
-
-      else {
-        const threadId = currentThread.thread_id;
-
-        const response = await fetch(
-          `${BACKEND_URL}/old_chat`,
-          {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              message: message,
-              thread_id: threadId,
-            }),
-          }
-        );
-
-        if (!response.ok) {
-          throw new Error("Failed to send message");
-        }
-
-        const data = await response.json();
-
-        console.log("Old chat response:", data);
-
-        /*
-         * IMPORTANT:
-         *
-         * DO NOT call fetchMessages() here.
-         *
-         * We already have the old messages in state.
-         * Just append the new user + assistant messages.
-         */
-
-        setMessages((prevMessages) => [
-          ...prevMessages,
-
-          {
-            id: `user-${Date.now()}`,
-            thread_id: threadId,
-            role: "user",
-            content: message,
-          },
-
-          {
-            id: `assistant-${Date.now()}`,
-            thread_id: threadId,
-            role: "assistant",
-            content: data.assistant_message,
-          },
-        ]);
-      }
-
-      setInput("");
-
-    } catch (error) {
-      console.error("Error sending message:", error);
-    } finally {
-      setLoading(false);
+    // Display the final assistant response
+    if (data.assistant_message) {
+      setMessages((prevMessages) => [
+        ...prevMessages,
+        {
+          id: `assistant-${Date.now()}`,
+          thread_id: threadId,
+          role: "assistant",
+          content: data.assistant_message,
+        },
+      ]);
     }
-  };
+
+  } catch (error) {
+    console.error("Approval error:", error);
+    window.alert(error.message);
+  } finally {
+    setApprovalLoading(false);
+  }
+};
+
+  const handleSendMessage = async (e) => {
+  e.preventDefault();
+
+  const message = input.trim();
+
+  if (
+    !message ||
+    loading ||
+    approvalLoading ||
+    hasPendingApproval
+  ) {
+    return;
+  }
+
+  try {
+    setLoading(true);
+
+    // =====================================================
+    // NEW CHAT
+    // =====================================================
+
+    if (currentThread === null) {
+      const response = await fetch(`${BACKEND_URL}/new_chat`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          message: message,
+        }),
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          data.detail || "Failed to create new chat"
+        );
+      }
+
+      console.log("New chat response:", data);
+
+      const newThreadId = data.thread_id;
+
+      if (!newThreadId) {
+        throw new Error("Backend did not return thread_id.");
+      }
+
+      const newMessages = [
+        {
+          id: `user-${Date.now()}`,
+          thread_id: newThreadId,
+          role: "user",
+          content: message,
+        },
+      ];
+
+      // Only add assistant message if workflow completed
+      if (
+        data.status !== "awaiting_approval" &&
+        data.assistant_message
+      ) {
+        newMessages.push({
+          id: `assistant-${Date.now() + 1}`,
+          thread_id: newThreadId,
+          role: "assistant",
+          content: data.assistant_message,
+        });
+      }
+
+      setMessages(newMessages);
+
+      handleWorkflowResponse(data, newThreadId);
+
+      // Refresh sidebar
+      const updatedThreads = await fetchThreads();
+
+      const newThread = updatedThreads?.find(
+        (thread) => thread.thread_id === newThreadId
+      );
+
+      if (newThread) {
+        setCurrentThread(newThread);
+      } else {
+        setCurrentThread({
+          thread_id: newThreadId,
+          title: "New conversation",
+        });
+      }
+    }
+
+    // =====================================================
+    // EXISTING CHAT
+    // =====================================================
+
+    else {
+      const threadId = currentThread.thread_id;
+
+      const response = await fetch(`${BACKEND_URL}/old_chat`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          message: message,
+          thread_id: threadId,
+        }),
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          data.detail || "Failed to send message"
+        );
+      }
+
+      console.log("Old chat response:", data);
+
+      const newMessages = [
+        {
+          id: `user-${Date.now()}`,
+          thread_id: threadId,
+          role: "user",
+          content: message,
+        },
+      ];
+
+      if (
+        data.status !== "awaiting_approval" &&
+        data.assistant_message
+      ) {
+        newMessages.push({
+          id: `assistant-${Date.now() + 1}`,
+          thread_id: threadId,
+          role: "assistant",
+          content: data.assistant_message,
+        });
+      }
+
+      setMessages((prevMessages) => [
+        ...prevMessages,
+        ...newMessages,
+      ]);
+
+      handleWorkflowResponse(data, threadId);
+    }
+
+    setInput("");
+
+  } catch (error) {
+    console.error("Error sending message:", error);
+    window.alert(error.message || "Unable to send your message.");
+  } finally {
+    setLoading(false);
+  }
+};
 
 
   return (
@@ -1248,6 +1410,164 @@ const Messages = () => {
               </div>
 
             ))}
+            {/* ================================================= */}
+{/* HUMAN-IN-THE-LOOP APPROVAL CARD */}
+{/* ================================================= */}
+
+{pendingApproval &&
+  pendingApproval.thread_id === currentThread?.thread_id && (
+
+  <div className="flex justify-start pr-4 sm:pr-8">
+
+    <div className="
+      w-full
+      max-w-[94%]
+      sm:max-w-[85%]
+      md:max-w-[78%]
+      rounded-2xl
+      border border-amber-400/25
+      bg-amber-400/[0.045]
+      p-4
+      shadow-[0_8px_30px_rgba(0,0,0,0.16)]
+    ">
+
+      {/* Header */}
+      <div className="mb-3 flex items-center gap-2">
+
+        <span className="
+          flex h-7 w-7 items-center justify-center
+          rounded-lg border border-amber-400/20
+          bg-amber-400/10
+        ">
+          ⚠
+        </span>
+
+        <div>
+          <p className="text-[10px] font-semibold tracking-wider text-amber-300">
+            HUMAN APPROVAL REQUIRED
+          </p>
+
+          <p className="mt-0.5 text-[10px] text-gray-500">
+            Workflow paused. Your decision is required.
+          </p>
+        </div>
+
+      </div>
+
+      {/* Message */}
+      <p className="mb-3 text-[12px] leading-5 text-gray-300">
+        {pendingApproval.message ||
+          "Do you approve this stock purchase?"}
+      </p>
+
+      {/* Stock details */}
+      <div className="
+        mb-4 grid grid-cols-2 sm:grid-cols-4 gap-2
+        rounded-xl border border-white/[0.07]
+        bg-black/20 p-3
+      ">
+
+        <div>
+          <p className="text-[8px] tracking-wider text-gray-600">
+            SYMBOL
+          </p>
+          <p className="mt-1 text-[12px] font-semibold text-gray-200">
+            {pendingApproval.stock_symbol || "—"}
+          </p>
+        </div>
+
+        <div>
+          <p className="text-[8px] tracking-wider text-gray-600">
+            QUANTITY
+          </p>
+          <p className="mt-1 text-[12px] font-semibold text-gray-200">
+            {pendingApproval.quantity ?? "—"}
+          </p>
+        </div>
+
+        <div>
+          <p className="text-[8px] tracking-wider text-gray-600">
+            PRICE / SHARE
+          </p>
+          <p className="mt-1 text-[12px] font-semibold text-gray-200">
+            {pendingApproval.price_per_share != null
+              ? Number(
+                  pendingApproval.price_per_share
+                ).toLocaleString(undefined, {
+                  maximumFractionDigits: 2,
+                })
+              : "—"}
+          </p>
+        </div>
+
+        <div>
+          <p className="text-[8px] tracking-wider text-gray-600">
+            TOTAL
+          </p>
+          <p className="mt-1 text-[12px] font-semibold text-amber-200">
+            {pendingApproval.total_amount != null
+              ? Number(
+                  pendingApproval.total_amount
+                ).toLocaleString(undefined, {
+                  maximumFractionDigits: 2,
+                })
+              : "—"}
+          </p>
+        </div>
+
+      </div>
+
+      {/* Action buttons */}
+      <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+
+        <button
+          type="button"
+          onClick={() => handleApproval(false)}
+          disabled={approvalLoading}
+          className="
+            rounded-xl border border-white/[0.10]
+            bg-white/[0.035] px-4 py-2.5
+            text-[10px] font-semibold tracking-wider
+            text-gray-300 transition
+            hover:border-red-400/30
+            hover:bg-red-400/[0.08]
+            hover:text-red-300
+            disabled:cursor-not-allowed
+            disabled:opacity-40
+          "
+        >
+          {approvalLoading ? "PLEASE WAIT..." : "REJECT"}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => handleApproval(true)}
+          disabled={approvalLoading}
+          className="
+            rounded-xl border border-emerald-400/30
+            bg-emerald-400/10 px-4 py-2.5
+            text-[10px] font-semibold tracking-wider
+            text-emerald-300 transition
+            hover:border-emerald-300/60
+            hover:bg-emerald-400/20
+            hover:text-emerald-200
+            disabled:cursor-not-allowed
+            disabled:opacity-40
+          "
+        >
+          {approvalLoading ? "SUBMITTING..." : "APPROVE PURCHASE"}
+        </button>
+
+      </div>
+
+      <p className="mt-3 text-[9px] leading-4 text-gray-600">
+        Review the transaction details carefully before approving.
+      </p>
+
+    </div>
+
+  </div>
+)}
 
           </div>
 
@@ -1379,6 +1699,58 @@ const Messages = () => {
               "
             />
 
+            <div className="...">
+
+  {/* Your existing input accent code */}
+
+  {/* NEW: PDF upload */}
+  <input
+    type="file"
+    accept=".pdf,application/pdf"
+    ref={fileInputRef}
+    onChange={handleFileUpload}
+    hidden
+  />
+
+  <button
+  type="button"
+  onClick={() => fileInputRef.current?.click()}
+  disabled={
+  !currentThread ||
+  uploading ||
+  loading ||
+  approvalLoading ||
+  hasPendingApproval
+}
+  title="Attach a PDF"
+  className="
+    flex items-center justify-center gap-2
+    h-10 px-3
+    shrink-0
+    rounded-xl
+    border border-violet-400/30
+    bg-violet-500/10
+    text-violet-300
+    hover:bg-violet-500/25
+    hover:border-violet-400/70
+    hover:text-violet-200
+    hover:shadow-[0_0_15px_rgba(139,92,246,0.2)]
+    transition-all duration-200
+    disabled:opacity-30
+    disabled:cursor-not-allowed
+  "
+>
+  <span>📎</span>
+  <span className="text-[10px] font-semibold tracking-wider">
+    ATTACH PDF
+  </span>
+</button>
+
+  {/* YOUR EXISTING TEXTAREA - DO NOT REMOVE */}
+
+  {/* Your existing SEND button */}
+
+</div>
 
             <textarea
               value={input}
@@ -1388,7 +1760,7 @@ const Messages = () => {
                   ? "Continue the conversation..."
                   : "Ask something..."
               }
-              disabled={loading}
+              disabled={loading || approvalLoading || hasPendingApproval}
               rows={1}
               className="
                 min-h-[40px]
@@ -1429,7 +1801,12 @@ const Messages = () => {
 
             <button
               type="submit"
-              disabled={!input.trim() || loading}
+              disabled={
+  !input.trim() ||
+  loading ||
+  approvalLoading ||
+  hasPendingApproval
+}
               className="
                 group/send
 
@@ -1566,12 +1943,19 @@ const Messages = () => {
                 text-gray-800
               "
             >
-              PRIVATE SESSION
+              {hasPendingApproval
+  ? "AWAITING APPROVAL"
+  : "PRIVATE SESSION"}
             </span>
 
           </div>
 
         </form>
+        {uploadStatus && (
+  <p className="text-xs text-gray-400 mt-2 text-center">
+    {uploadStatus}
+  </p>
+)}
 
       </div>
 

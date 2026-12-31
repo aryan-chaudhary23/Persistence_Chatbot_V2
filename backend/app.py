@@ -9,7 +9,9 @@ from langgraph.graph.message import add_messages
 from langgraph.checkpoint.postgres import PostgresSaver
 import os
 import psycopg
-from fastapi import FastAPI, Path, HTTPException, Query
+from fastapi import FastAPI, Path, HTTPException, Query, UploadFile, File, Form, HTTPException
+from supabase import create_client, Client
+from starlette.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 import json
 from pydantic import BaseModel, Field
@@ -20,6 +22,21 @@ from langchain_core.tools import tool
 import requests
 from langchain_community.tools import DuckDuckGoSearchRun
 from langchain_community.utilities import DuckDuckGoSearchAPIWrapper
+
+SUPABASE_URL = os.getenv("SUPABASE_URL")
+SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+SUPABASE_STORAGE_BUCKET = os.getenv("SUPABASE_STORAGE_BUCKET")
+
+if not all([
+    SUPABASE_URL,
+    SUPABASE_SERVICE_ROLE_KEY,
+    SUPABASE_STORAGE_BUCKET
+]):
+    raise ValueError("Supabase Storage configuration is missing")
+
+MAX_FILE_SIZE = 20 * 1024 * 1024  # 20 MB
+
+supabase: Client = None
 
 search_wrapper = DuckDuckGoSearchAPIWrapper(
     backend="duckduckgo",
@@ -37,15 +54,6 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-)
-
-search_wrapper = DuckDuckGoSearchAPIWrapper(
-    backend="duckduckgo",
-    max_results=5,
-)
-
-search_tool = DuckDuckGoSearchRun(
-    api_wrapper=search_wrapper,
 )
 @tool
 def calculator(first_num:float, second_num: float, operation:str) -> dict:
